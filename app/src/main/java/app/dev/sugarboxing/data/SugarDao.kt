@@ -21,6 +21,12 @@ interface SugarDao {
     @Delete
     suspend fun deleteMember(member: MemberEntity)
 
+    @Query("DELETE FROM members")
+    suspend fun deleteAllMembers()
+
+    @Query("DELETE FROM sqlite_sequence WHERE name = 'members'")
+    suspend fun resetMemberIds()
+
     @Query("SELECT * FROM combinations ORDER BY createdAt DESC")
     fun observeCombinations(): Flow<List<CombinationEntity>>
 

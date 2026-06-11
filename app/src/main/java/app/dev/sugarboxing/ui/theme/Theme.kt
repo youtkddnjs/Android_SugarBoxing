@@ -1,23 +1,30 @@
 package app.dev.sugarboxing.ui.theme
 
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.lightColorScheme
+import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.graphics.Color
 
-private val LightColorScheme = lightColorScheme(
-    primary = SugarBlack,
-    onPrimary = Color.White,
-    primaryContainer = SugarGoldSoft,
-    onPrimaryContainer = SugarInk,
-    secondary = SugarGray,
-    tertiary = SugarGold,
-    background = SugarCream,
-    surface = SugarSurface,
-    surfaceVariant = Color(0xFFECE4D5),
-    onBackground = SugarInk,
-    onSurface = SugarInk,
-    onSurfaceVariant = SugarGray
+private val DarkSportsColorScheme = darkColorScheme(
+    primary = SugarAccent,
+    onPrimary = SugarText,
+    primaryContainer = Color(0xFF4A121A),
+    onPrimaryContainer = SugarText,
+    secondary = SugarSubText,
+    onSecondary = SugarBackground,
+    secondaryContainer = SugarDivider,
+    onSecondaryContainer = SugarText,
+    tertiary = SugarPerformance,
+    onTertiary = SugarBackground,
+    background = SugarBackground,
+    onBackground = SugarText,
+    surface = SugarPanel,
+    onSurface = SugarText,
+    surfaceVariant = SugarDivider,
+    onSurfaceVariant = SugarSubText,
+    outline = SugarDivider,
+    error = SugarChartDanger,
+    onError = SugarText
 )
 
 @Composable
@@ -27,7 +34,7 @@ fun SugarBoxingTheme(
     dynamicColor: Boolean = false,
     content: @Composable () -> Unit
 ) {
-    val colorScheme = LightColorScheme
+    val colorScheme = DarkSportsColorScheme
 
     MaterialTheme(
         colorScheme = colorScheme,

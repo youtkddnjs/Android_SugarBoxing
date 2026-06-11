@@ -17,14 +17,17 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -37,6 +40,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -53,7 +57,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CenterAlignedTopAppBar
-import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DatePicker
 import androidx.compose.material3.DatePickerDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -94,9 +98,12 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.TextRange
@@ -114,6 +121,20 @@ import app.dev.sugarboxing.data.CombinationEntity
 import app.dev.sugarboxing.data.Member
 import app.dev.sugarboxing.data.SugarRepository
 import app.dev.sugarboxing.notify.ReminderScheduler
+import app.dev.sugarboxing.ui.theme.SugarAccent
+import app.dev.sugarboxing.ui.theme.SugarBackground
+import app.dev.sugarboxing.ui.theme.SugarChartBlue
+import app.dev.sugarboxing.ui.theme.SugarChartDanger
+import app.dev.sugarboxing.ui.theme.SugarChartGreen
+import app.dev.sugarboxing.ui.theme.SugarChartLine
+import app.dev.sugarboxing.ui.theme.SugarChartOrange
+import app.dev.sugarboxing.ui.theme.SugarChartPurple
+import app.dev.sugarboxing.ui.theme.SugarChartText
+import app.dev.sugarboxing.ui.theme.SugarDivider
+import app.dev.sugarboxing.ui.theme.SugarPanel
+import app.dev.sugarboxing.ui.theme.SugarPerformance
+import app.dev.sugarboxing.ui.theme.SugarSubText
+import app.dev.sugarboxing.ui.theme.SugarText
 import app.dev.sugarboxing.ui.theme.SugarBoxingTheme
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.Dispatchers
@@ -121,6 +142,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -173,21 +195,30 @@ class MainActivity : ComponentActivity() {
 class SugarViewModel(application: Application) : AndroidViewModel(application) {
     private val repository = SugarRepository(application)
     private val prefs = application.getSharedPreferences("sugar_settings", Context.MODE_PRIVATE)
+    val membersLoaded = MutableStateFlow(false)
+    val combinationsLoaded = MutableStateFlow(false)
 
-    val members: StateFlow<List<Member>> = repository.members.stateIn(
+    val members: StateFlow<List<Member>> = repository.members
+        .onEach { membersLoaded.value = true }
+        .stateIn(
         viewModelScope,
-        SharingStarted.WhileSubscribed(5_000),
+        SharingStarted.Eagerly,
         emptyList()
     )
     val combinations: StateFlow<List<CombinationEntity>> = repository.combinations
-        .map { list -> list.map(repository::decryptCombination) }
-        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+        .onEach { combinationsLoaded.value = true }
+        .stateIn(viewModelScope, SharingStarted.Eagerly, emptyList())
 
     val message = MutableStateFlow("")
     val loadingMessage = MutableStateFlow("")
+    val hideExpiredMembers = MutableStateFlow(prefs.getBoolean("hide_expired_members", false))
 
     fun saveMember(member: Member) {
         viewModelScope.launch {
+            if (isDuplicateMember(member, members.value)) {
+                showMessage("이미 같은 이름과 생년월일의 회원이 등록되어 있습니다.")
+                return@launch
+            }
             setLoading("회원 정보를 저장하는 중입니다.")
             runCatching {
                 repository.saveMember(member)
@@ -225,24 +256,74 @@ class SugarViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun importMembersCsv(csv: String, onResult: (Int) -> Unit) {
+    fun importMembersCsv(csv: String, onResult: (ImportResult) -> Unit) {
         viewModelScope.launch {
             setLoading("CSV 회원을 대량 등록하는 중입니다.")
             runCatching {
                 val importedMembers = withContext(Dispatchers.Default) { parseMembersCsv(csv) }
-                importedMembers.forEach { repository.saveMember(it.copy(id = 0)) }
+                val savedKeys = members.value.mapNotNull { memberDuplicateKey(it) }.toMutableSet()
+                var savedCount = 0
+                var duplicateCount = 0
+                importedMembers.forEach { member ->
+                    val key = memberDuplicateKey(member)
+                    if (key == null || savedKeys.add(key)) {
+                        repository.saveMember(member.copy(id = 0))
+                        savedCount++
+                    } else {
+                        duplicateCount++
+                    }
+                }
                 ReminderScheduler.scheduleDailyCheck(getApplication())
-                importedMembers.size
-            }.onSuccess { count ->
+                ImportResult(savedCount, duplicateCount)
+            }.onSuccess { result ->
                 clearLoading()
-                showMessage("대량 등록 완료: ${count}명")
-                onResult(count)
+                showMessage(importResultMessage(result))
+                onResult(result)
             }.onFailure { error ->
                 clearLoading()
                 showMessage("대량 등록 실패: ${error.message ?: "알 수 없는 오류"}")
-                onResult(0)
+                onResult(ImportResult(0, 0, failed = true))
             }
         }
+    }
+
+    fun resetMembers(onResult: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            setLoading("회원 정보를 초기화하는 중입니다.")
+            runCatching {
+                repository.deleteAllMembers()
+                ReminderScheduler.scheduleDailyCheck(getApplication())
+            }.onSuccess {
+                clearLoading()
+                showMessage("회원 정보가 초기화되었습니다.")
+                onResult(true, "회원 정보가 초기화되었습니다.")
+            }.onFailure { error ->
+                clearLoading()
+                onResult(false, "회원 초기화 실패: ${error.message ?: "알 수 없는 오류"}")
+            }
+        }
+    }
+
+    fun deleteMember(member: Member, onDone: () -> Unit) {
+        viewModelScope.launch {
+            setLoading("회원 정보를 삭제하는 중입니다.")
+            runCatching {
+                repository.deleteMember(member)
+                ReminderScheduler.scheduleDailyCheck(getApplication())
+            }.onSuccess {
+                clearLoading()
+                showMessage("회원 정보가 삭제되었습니다.")
+                onDone()
+            }.onFailure { error ->
+                clearLoading()
+                showMessage("회원 삭제 실패: ${error.message ?: "알 수 없는 오류"}")
+            }
+        }
+    }
+
+    fun setHideExpiredMembers(hide: Boolean) {
+        prefs.edit().putBoolean("hide_expired_members", hide).apply()
+        hideExpiredMembers.value = hide
     }
 
     fun setLoading(text: String) {
@@ -309,12 +390,13 @@ class SugarViewModel(application: Application) : AndroidViewModel(application) {
 }
 
 private enum class Tab(val label: String) {
-    Main("메인"), Register("등록"), Workout("운동"), Calendar("캘린더")
+    Main("메인"), Register("등록"), Stats("통계"), Workout("운동"), Calendar("캘린더")
 }
 
 private fun Tab.iconRes(): Int = when (this) {
     Tab.Main -> R.drawable.baseline_home_24
     Tab.Register -> R.drawable.baseline_person_add_24
+    Tab.Stats -> R.drawable.baseline_bar_chart_24
     Tab.Workout -> R.drawable.baseline_fitness_center_24
     Tab.Calendar -> R.drawable.baseline_calendar_month_24
 }
@@ -325,7 +407,10 @@ private enum class MemberSort(val label: String) {
 
 @Composable
 private fun SugarApp(viewModel: SugarViewModel) {
-    var intro by remember { mutableStateOf(true) }
+    var permissionReady by remember { mutableStateOf(false) }
+    var minimumSplashDone by remember { mutableStateOf(false) }
+    val membersLoaded by viewModel.membersLoaded.collectAsState()
+    val combinationsLoaded by viewModel.combinationsLoaded.collectAsState()
     val context = LocalContext.current
     val imagePermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
         if (granted) {
@@ -336,17 +421,20 @@ private fun SugarApp(viewModel: SugarViewModel) {
                 Toast.makeText(context, "프로필 사진 등록을 위해 사진 접근 권한이 필요합니다.", Toast.LENGTH_LONG).show()
             }
         }
-        intro = false
+        permissionReady = true
+    }
+    LaunchedEffect(Unit) {
+        delay(1_800)
+        minimumSplashDone = true
     }
     LaunchedEffect(Unit) {
         if (hasImagePermission(context) || imagePermission() == null) {
-            delay(1_000)
-            intro = false
+            permissionReady = true
         } else {
             requestImagePermissionIfNeeded(context, imagePermissionLauncher::launch)
         }
     }
-    if (intro) {
+    if (!minimumSplashDone || !permissionReady || !membersLoaded || !combinationsLoaded) {
         IntroScreen()
     } else {
         AppScaffold(viewModel)
@@ -374,10 +462,10 @@ private fun IntroScreen() {
         ),
         label = "contentAlpha"
     )
-    Surface(Modifier.fillMaxSize(), color = Color(0xFF0F0F0F)) {
+    Surface(Modifier.fillMaxSize(), color = SugarBackground) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             Surface(
-                color = Color(0xFF181612),
+                color = SugarPanel,
                 shape = RoundedCornerShape(8.dp),
                 modifier = Modifier.padding(24.dp)
             ) {
@@ -392,15 +480,46 @@ private fun IntroScreen() {
                         contentScale = ContentScale.Fit
                     )
                     Spacer(Modifier.height(20.dp))
-                    Text("SUGAR", modifier = Modifier.alpha(contentAlpha), style = MaterialTheme.typography.titleLarge, color = Color.White)
-                    Text("BOXING", modifier = Modifier.alpha(contentAlpha), style = MaterialTheme.typography.titleLarge, color = Color.White)
+                    Text("SUGAR", modifier = Modifier.alpha(contentAlpha), style = MaterialTheme.typography.titleLarge, color = SugarText)
+                    Text("BOXING", modifier = Modifier.alpha(contentAlpha), style = MaterialTheme.typography.titleLarge, color = SugarText)
                     Spacer(Modifier.height(6.dp))
-                    Text("PREMIUM", modifier = Modifier.alpha(contentAlpha), style = MaterialTheme.typography.labelLarge, color = Color(0xFFD6B25E))
+                    Text("PREMIUM", modifier = Modifier.alpha(contentAlpha), style = MaterialTheme.typography.labelLarge, color = SugarAccent)
                     Spacer(Modifier.height(14.dp))
-                    Text("필요한 정보를 불러오는 중입니다.", style = MaterialTheme.typography.bodyLarge, color = Color(0xFFF4EFE5))
+                    Text("필요한 정보를 불러오는 중입니다.", style = MaterialTheme.typography.bodyLarge, color = SugarSubText)
+                    Spacer(Modifier.height(18.dp))
+                    LoadingSpinner(size = 48)
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun LoadingSpinner(size: Int = 40) {
+    val transition = rememberInfiniteTransition(label = "loadingSpinner")
+    val rotation by transition.animateFloat(
+        initialValue = 0f,
+        targetValue = 360f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = 850, easing = LinearEasing)
+        ),
+        label = "spinnerRotation"
+    )
+    Canvas(modifier = Modifier.size(size.dp)) {
+        drawArc(
+            color = Color.White.copy(alpha = 0.22f),
+            startAngle = 0f,
+            sweepAngle = 360f,
+            useCenter = false,
+            style = Stroke(width = 4.dp.toPx())
+        )
+        drawArc(
+            color = Color.White,
+            startAngle = rotation,
+            sweepAngle = 92f,
+            useCenter = false,
+            style = Stroke(width = 4.dp.toPx())
+        )
     }
 }
 
@@ -414,6 +533,7 @@ private fun AppScaffold(viewModel: SugarViewModel) {
     var pendingNavigation by remember { mutableStateOf<(() -> Unit)?>(null) }
     val message by viewModel.message.collectAsState()
     val loadingMessage by viewModel.loadingMessage.collectAsState()
+    val members by viewModel.members.collectAsState()
     val notificationLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
     val context = LocalContext.current
 
@@ -454,14 +574,14 @@ private fun AppScaffold(viewModel: SugarViewModel) {
                         }
                     },
                     colors = TopAppBarDefaults.topAppBarColors(
-                        containerColor = Color(0xFF111111),
-                        titleContentColor = Color.White,
-                        actionIconContentColor = Color(0xFFD6B25E)
+                        containerColor = SugarPanel,
+                        titleContentColor = SugarText,
+                        actionIconContentColor = SugarAccent
                     )
                 )
             },
             bottomBar = {
-                NavigationBar(containerColor = Color(0xFF111111), tonalElevation = 3.dp) {
+                NavigationBar(containerColor = SugarPanel, tonalElevation = 3.dp) {
                     Tab.entries.forEach { tab ->
                         NavigationBarItem(
                             selected = selectedTab == tab,
@@ -479,9 +599,9 @@ private fun AppScaffold(viewModel: SugarViewModel) {
                                 Surface(
                                     shape = RoundedCornerShape(8.dp),
                                     color = if (selectedTab == tab) {
-                                        Color(0xFFD6B25E)
+                                        SugarAccent
                                     } else {
-                                        Color(0xFF2A2824)
+                                        SugarDivider
                                     },
                                     modifier = Modifier.size(width = 48.dp, height = 34.dp)
                                 ) {
@@ -489,15 +609,15 @@ private fun AppScaffold(viewModel: SugarViewModel) {
                                         Icon(
                                             painter = painterResource(tab.iconRes()),
                                             contentDescription = tab.label,
-                                            tint = if (selectedTab == tab) Color(0xFF111111) else Color(0xFFF4EFE5),
+                                            tint = if (selectedTab == tab) SugarText else SugarSubText,
                                             modifier = Modifier.size(22.dp)
                                         )
                                     }
                                 }
                             },
                             colors = NavigationBarItemDefaults.colors(
-                                selectedTextColor = Color(0xFFD6B25E),
-                                unselectedTextColor = Color(0xFFF4EFE5),
+                                selectedTextColor = SugarAccent,
+                                unselectedTextColor = SugarSubText,
                                 indicatorColor = Color.Transparent
                             )
                         )
@@ -520,7 +640,7 @@ private fun AppScaffold(viewModel: SugarViewModel) {
                 }
             }
         ) { padding ->
-            Column(Modifier.padding(padding).fillMaxSize()) {
+            Column(Modifier.padding(padding).imePadding().fillMaxSize()) {
                 if (message.isNotBlank()) {
                     Surface(color = MaterialTheme.colorScheme.primaryContainer, modifier = Modifier.fillMaxWidth()) {
                         Text(message, Modifier.padding(12.dp), fontWeight = FontWeight.SemiBold)
@@ -534,7 +654,11 @@ private fun AppScaffold(viewModel: SugarViewModel) {
                             viewModel = viewModel,
                             onEditingChanged = { editingMemberOpen = it }
                         )
-                        Tab.Register -> MemberFormScreen(onSave = viewModel::saveMember)
+                        Tab.Register -> MemberFormScreen(
+                            existingMembers = members,
+                            onSave = viewModel::saveMember
+                        )
+                        Tab.Stats -> StatsScreen(viewModel)
                         Tab.Workout -> WorkoutScreen(viewModel)
                         Tab.Calendar -> CalendarScreen(viewModel)
                     }
@@ -600,7 +724,7 @@ private fun LoadingOverlay(message: String) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                CircularProgressIndicator(color = MaterialTheme.colorScheme.tertiary)
+                LoadingSpinner()
                 Text(message, fontWeight = FontWeight.SemiBold, textAlign = TextAlign.Center)
             }
         }
@@ -613,6 +737,9 @@ private fun MainScreen(
     onEditingChanged: (Boolean) -> Unit
 ) {
     val members by viewModel.members.collectAsState()
+    val hideExpiredMembers by viewModel.hideExpiredMembers.collectAsState()
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var query by remember { mutableStateOf("") }
     var sort by remember { mutableStateOf(MemberSort.Locker) }
     var ascending by remember { mutableStateOf(true) }
@@ -621,14 +748,19 @@ private fun MainScreen(
 
     LaunchedEffect(editingMember != null) {
         onEditingChanged(editingMember != null)
+        if (editingMember == null) {
+            focusManager.clearFocus(force = true)
+            keyboardController?.hide()
+        }
     }
 
     val filtered = members.filter { member ->
         val q = query.trim()
-        q.isBlank() ||
+        val matchesQuery = q.isBlank() ||
             member.name.contains(q, ignoreCase = true) ||
             member.lockerNumber.contains(q, ignoreCase = true) ||
             member.phone.takeLast(4).contains(q)
+        matchesQuery && (!hideExpiredMembers || !member.isExpired())
     }.let { list ->
         when (sort) {
             MemberSort.Locker -> list.sortedBy { it.lockerNumber.padStart(10, '0') }
@@ -641,6 +773,7 @@ private fun MainScreen(
     if (editingMember != null) {
         MemberFormScreen(
             initial = editingMember,
+            existingMembers = members,
             onSave = {
                 viewModel.saveMember(it)
                 editingMember = null
@@ -649,13 +782,19 @@ private fun MainScreen(
             onCancel = {
                 editingMember = null
                 onEditingChanged(false)
+            },
+            onDelete = { member ->
+                viewModel.deleteMember(member) {
+                    editingMember = null
+                    onEditingChanged(false)
+                }
             }
         )
         return
     }
 
     Column(Modifier.fillMaxSize().padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        PageHeader("회원 목록")
+        PageHeader("회원 목록", if (hideExpiredMembers) "만료 회원 숨김 적용 중" else null)
         Surface(
             color = MaterialTheme.colorScheme.surface,
             shape = RoundedCornerShape(8.dp),
@@ -828,36 +967,699 @@ private fun memberListBackground(member: Member): Color {
     val end = parseDateOrNull(member.endDate) ?: return genderBackground(member.gender)
     val days = ChronoUnit.DAYS.between(LocalDate.now(), end)
     return when {
-        days < 0 -> Color(0xFFE8D9FF)
-        days <= 7 -> Color(0xFF7F1D1D)
-        days <= 15 -> Color(0xFFFFB86B)
-        days <= 30 -> Color(0xFFFFF3A3)
+        days < 0 -> Color(0xFF2E1065)
+        days <= 7 -> Color(0xFF4C0519)
+        days <= 15 -> Color(0xFF7F1D1D)
+        days <= 30 -> Color(0xFF9F2A2A)
         else -> genderBackground(member.gender)
     }
 }
 
 private fun genderBackground(gender: String): Color =
-    if (gender == "녀") Color(0xFFFFEEF4) else Color(0xFFEAF4FF)
+    if (gender == "녀") Color(0xFFFFD7E5) else Color(0xFFD8ECFF)
 
 private fun memberListContentColor(endDate: String): Color {
-    val end = parseDateOrNull(endDate) ?: return Color(0xFF1C1B18)
+    val end = parseDateOrNull(endDate) ?: return SugarText
     val days = ChronoUnit.DAYS.between(LocalDate.now(), end)
-    return if (days in 0..7) Color.White else Color(0xFF1C1B18)
+    return if (days <= 30) SugarText else Color(0xFF0B0F14)
 }
+
+private fun Member.isExpired(today: LocalDate = LocalDate.now()): Boolean {
+    val end = parseDateOrNull(endDate) ?: return false
+    return end.isBefore(today)
+}
+
+private fun isDuplicateMember(member: Member, members: List<Member>): Boolean {
+    val key = memberDuplicateKey(member) ?: return false
+    return members.any { existing ->
+        existing.id != member.id && memberDuplicateKey(existing) == key
+    }
+}
+
+private fun memberDuplicateKey(member: Member): String? {
+    val name = member.name.trim().replace(Regex("\\s+"), " ")
+    val birthDate = member.birthDate.trim()
+    if (name.isBlank() || birthDate.isBlank()) return null
+    return "${name.lowercase()}|$birthDate"
+}
+
+data class ImportResult(
+    val savedCount: Int,
+    val duplicateCount: Int,
+    val failed: Boolean = false
+)
+
+private fun importResultMessage(result: ImportResult): String {
+    if (result.failed) return "대량 등록에 실패했습니다."
+    return buildString {
+        append("${result.savedCount}명의 회원을 대량 등록했습니다.")
+        if (result.duplicateCount > 0) {
+            append(" 중복 회원 ${result.duplicateCount}명은 제외했습니다.")
+        }
+        if (result.savedCount == 0 && result.duplicateCount == 0) {
+            clear()
+            append("등록할 회원이 없습니다.")
+        }
+    }
+}
+
+private enum class StatsTab(val label: String) {
+    Registered("등록"),
+    Expiring("만료"),
+    Gender("성별"),
+    StudentAdult("학생/성인"),
+    WorkoutTime("시간대"),
+    AgeGroup("나이대")
+}
+
+private enum class DateStatMode(val label: String) {
+    Monthly("월별"),
+    Yearly("년도별")
+}
+
+private data class StatBucket(
+    val label: String,
+    val count: Int
+)
+
+@Composable
+private fun StatsScreen(viewModel: SugarViewModel) {
+    val members by viewModel.members.collectAsState()
+    var selected by remember { mutableStateOf(StatsTab.Registered) }
+    var selectedYear by remember { mutableStateOf(LocalDate.now().year) }
+    var dateStatMode by remember { mutableStateOf(DateStatMode.Monthly) }
+    var includeExpiredMembers by remember { mutableStateOf(false) }
+    val today = remember { LocalDate.now() }
+    val filteredMembers = remember(members, includeExpiredMembers, today) {
+        if (includeExpiredMembers) members else members.filter { it.isCurrentMember(today) }
+    }
+
+    LazyColumn(
+        modifier = Modifier.fillMaxSize(),
+        contentPadding = PaddingValues(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            PageHeader(
+                title = "통계",
+                subtitle = if (selected == StatsTab.Registered || selected == StatsTab.Expiring) {
+                    if (dateStatMode == DateStatMode.Monthly) "${selectedYear}년 월별 현황" else "년도별 전체 현황"
+                } else if (includeExpiredMembers) {
+                    "만료 회원 포함 전체 회원 기준"
+                } else {
+                    "현재 이용 기간 내 회원 기준"
+                }
+            )
+        }
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                StatsTab.entries.forEach { tab ->
+                    FilterChip(
+                        selected = selected == tab,
+                        onClick = { selected = tab },
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+        }
+        item {
+            when (selected) {
+                StatsTab.Registered -> {
+                    DateStatModeSelector(dateStatMode) { dateStatMode = it }
+                    Spacer(Modifier.height(12.dp))
+                    if (dateStatMode == DateStatMode.Monthly) {
+                        YearSelector(selectedYear) { selectedYear = it }
+                        Spacer(Modifier.height(12.dp))
+                        MonthlyTableCard(
+                            title = "${selectedYear}년 등록 인원",
+                            buckets = monthlyBuckets(members, selectedYear) { it.startDate },
+                            emptyText = "선택한 연도에 등록된 회원이 없습니다."
+                        )
+                    } else {
+                        BarChartCard(
+                            title = "년도별 등록 인원",
+                            buckets = yearlyBuckets(members) { it.startDate },
+                            emptyText = "등록일이 입력된 회원이 없습니다.",
+                            colors = listOf(SugarAccent)
+                        )
+                    }
+                }
+                StatsTab.Expiring -> {
+                    DateStatModeSelector(dateStatMode) { dateStatMode = it }
+                    Spacer(Modifier.height(12.dp))
+                    if (dateStatMode == DateStatMode.Monthly) {
+                        YearSelector(selectedYear) { selectedYear = it }
+                        Spacer(Modifier.height(12.dp))
+                        MonthlyTableCard(
+                            title = "${selectedYear}년 만료 인원",
+                            buckets = monthlyBuckets(members, selectedYear) { it.endDate },
+                            emptyText = "선택한 연도에 만료일이 있는 회원이 없습니다."
+                        )
+                    } else {
+                        BarChartCard(
+                            title = "년도별 만료 인원",
+                            buckets = yearlyBuckets(members) { it.endDate },
+                            emptyText = "만료일이 입력된 회원이 없습니다.",
+                            colors = listOf(SugarPerformance)
+                        )
+                    }
+                }
+                StatsTab.Gender -> StackedRatioChartCard(
+                    title = "여성, 남성 비율",
+                    buckets = genderBuckets(filteredMembers),
+                    colors = listOf(Color(0xFFFFD7E5), SugarChartBlue)
+                )
+                StatsTab.StudentAdult -> StackedRatioChartCard(
+                    title = "학생, 성인 비율",
+                    buckets = studentAdultBuckets(filteredMembers),
+                    colors = listOf(SugarPerformance, SugarChartGreen)
+                )
+                StatsTab.WorkoutTime -> VerticalBarChartCard(
+                    title = "운동 시간대별 그래프",
+                    buckets = workoutTimeBuckets(filteredMembers),
+                    emptyText = "운동 시간대가 입력된 회원이 없습니다.",
+                    colors = chartPalette()
+                )
+                StatsTab.AgeGroup -> PieChartCard(
+                    title = "나이대별 그래프",
+                    buckets = ageGroupBuckets(filteredMembers),
+                    emptyText = "나이를 계산할 수 있는 회원이 없습니다.",
+                    colors = chartPalette()
+                )
+            }
+        }
+        if (selected != StatsTab.Registered && selected != StatsTab.Expiring) {
+            item {
+                IncludeExpiredMembersCheck(
+                    checked = includeExpiredMembers,
+                    onCheckedChange = { includeExpiredMembers = it }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun DateStatModeSelector(
+    selected: DateStatMode,
+    onSelect: (DateStatMode) -> Unit
+) {
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        DateStatMode.entries.forEach { mode ->
+            FilterChip(
+                selected = selected == mode,
+                onClick = { onSelect(mode) },
+                label = { Text(mode.label) }
+            )
+        }
+    }
+}
+
+@Composable
+private fun YearSelector(
+    year: Int,
+    onYearChange: (Int) -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            OutlinedButton(onClick = { onYearChange(year - 1) }, shape = RoundedCornerShape(8.dp)) {
+                Text("이전")
+            }
+            Text("${year}년", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
+            OutlinedButton(onClick = { onYearChange(year + 1) }, shape = RoundedCornerShape(8.dp)) {
+                Text("다음")
+            }
+        }
+    }
+}
+
+@Composable
+private fun IncludeExpiredMembersCheck(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth().clickable { onCheckedChange(!checked) }
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(checked = checked, onCheckedChange = onCheckedChange)
+            Spacer(Modifier.width(8.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text("만료인원 포함", fontWeight = FontWeight.SemiBold)
+                Text(
+                    if (checked) "만료된 회원까지 모두 포함합니다." else "현재 이용 기간 내 회원만 표시합니다.",
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CountStatCard(
+    title: String,
+    count: Int,
+    caption: String
+) {
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            Text(
+                text = "${count}명",
+                style = MaterialTheme.typography.headlineLarge,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(caption, color = MaterialTheme.colorScheme.secondary)
+        }
+    }
+}
+
+@Composable
+private fun MonthlyTableCard(
+    title: String,
+    buckets: List<StatBucket>,
+    emptyText: String
+) {
+    val total = buckets.sumOf { it.count }
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (total == 0) {
+                Text(emptyText, color = MaterialTheme.colorScheme.secondary)
+            }
+            Surface(
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                shape = RoundedCornerShape(8.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(Modifier.padding(horizontal = 12.dp, vertical = 10.dp)) {
+                    Text("월", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold)
+                    Text("인원", modifier = Modifier.weight(1f), fontWeight = FontWeight.Bold, textAlign = TextAlign.End)
+                }
+            }
+            buckets.forEach { bucket ->
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(bucket.label, modifier = Modifier.weight(1f))
+                    Text("${bucket.count}명", modifier = Modifier.weight(1f), textAlign = TextAlign.End, fontWeight = FontWeight.SemiBold)
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            }
+            Text("총 ${total}명", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+        }
+    }
+}
+
+@Composable
+private fun BarChartCard(
+    title: String,
+    buckets: List<StatBucket>,
+    showPercent: Boolean = false,
+    emptyText: String = "표시할 통계가 없습니다.",
+    colors: List<Color> = chartPalette(),
+    showZeroBuckets: Boolean = false
+) {
+    val total = buckets.sumOf { it.count }
+    val maxCount = buckets.maxOfOrNull { it.count } ?: 0
+
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (total == 0 && !showZeroBuckets) {
+                Text(emptyText, color = MaterialTheme.colorScheme.secondary)
+            } else {
+                buckets.forEachIndexed { index, bucket ->
+                    StatBarRow(
+                        bucket = bucket,
+                        fraction = if (maxCount == 0) 0f else bucket.count.toFloat() / maxCount.toFloat(),
+                        percent = if (total == 0) 0 else bucket.count * 100 / total,
+                        showPercent = showPercent,
+                        color = colors[index % colors.size]
+                    )
+                }
+                Text("총 ${total}명", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StackedRatioChartCard(
+    title: String,
+    buckets: List<StatBucket>,
+    colors: List<Color>,
+    emptyText: String = "표시할 통계가 없습니다."
+) {
+    val total = buckets.sumOf { it.count }
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (total == 0) {
+                Text(emptyText, color = MaterialTheme.colorScheme.secondary)
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(SugarDivider)
+                ) {
+                    buckets.forEachIndexed { index, bucket ->
+                        if (bucket.count > 0) {
+                            Box(
+                                modifier = Modifier
+                                    .weight(bucket.count.toFloat())
+                                    .fillMaxSize()
+                                    .background(colors[index % colors.size])
+                            )
+                        }
+                    }
+                }
+                buckets.forEachIndexed { index, bucket ->
+                    val percent = bucket.count * 100 / total
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(
+                            modifier = Modifier
+                                .size(12.dp)
+                                .clip(RoundedCornerShape(3.dp))
+                                .background(colors[index % colors.size])
+                        )
+                        Text("${bucket.label} ${bucket.count}명 (${percent}%)", color = MaterialTheme.colorScheme.secondary)
+                    }
+                }
+                Text("총 ${total}명", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun VerticalBarChartCard(
+    title: String,
+    buckets: List<StatBucket>,
+    emptyText: String = "표시할 통계가 없습니다.",
+    colors: List<Color> = chartPalette()
+) {
+    val total = buckets.sumOf { it.count }
+    val maxCount = buckets.maxOfOrNull { it.count } ?: 0
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (total == 0) {
+                Text(emptyText, color = MaterialTheme.colorScheme.secondary)
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth().height(220.dp).horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.Bottom
+                ) {
+                    buckets.forEachIndexed { index, bucket ->
+                        Column(
+                            modifier = Modifier.width(46.dp).height(220.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Bottom
+                        ) {
+                            Text(bucket.count.toString(), style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                            Spacer(Modifier.height(4.dp))
+                            Box(
+                                modifier = Modifier
+                                    .width(28.dp)
+                                    .height(((bucket.count.toFloat() / maxCount.toFloat()).coerceIn(0f, 1f) * 150).dp)
+                                    .clip(RoundedCornerShape(6.dp))
+                                    .background(colors[index % colors.size])
+                            )
+                            Spacer(Modifier.height(6.dp))
+                            Text(bucket.label.replace("오전 ", "오전\n").replace("오후 ", "오후\n"), textAlign = TextAlign.Center, style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                }
+                Text("총 ${total}명", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun PieChartCard(
+    title: String,
+    buckets: List<StatBucket>,
+    emptyText: String = "표시할 통계가 없습니다.",
+    colors: List<Color> = chartPalette()
+) {
+    val nonZeroBuckets = buckets.filter { it.count > 0 }
+    val total = nonZeroBuckets.sumOf { it.count }
+    Surface(
+        color = MaterialTheme.colorScheme.surface,
+        shape = RoundedCornerShape(8.dp),
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text(title, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+            if (total == 0) {
+                Text(emptyText, color = MaterialTheme.colorScheme.secondary)
+            } else {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                    Canvas(modifier = Modifier.size(150.dp)) {
+                        var startAngle = -90f
+                        nonZeroBuckets.forEachIndexed { index, bucket ->
+                            val sweep = bucket.count.toFloat() / total.toFloat() * 360f
+                            drawArc(
+                                color = colors[index % colors.size],
+                                startAngle = startAngle,
+                                sweepAngle = sweep,
+                                useCenter = false,
+                                style = Stroke(width = 34f)
+                            )
+                            startAngle += sweep
+                        }
+                    }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        nonZeroBuckets.forEachIndexed { index, bucket ->
+                            val percent = bucket.count * 100 / total
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(12.dp)
+                                        .clip(RoundedCornerShape(3.dp))
+                                        .background(colors[index % colors.size])
+                                )
+                                Text("${bucket.label} ${bucket.count}명 (${percent}%)", color = MaterialTheme.colorScheme.secondary)
+                            }
+                        }
+                    }
+                }
+                Text("총 ${total}명", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.secondary)
+            }
+        }
+    }
+}
+
+@Composable
+private fun StatBarRow(
+    bucket: StatBucket,
+    fraction: Float,
+    percent: Int,
+    showPercent: Boolean,
+    color: Color
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(bucket.label, modifier = Modifier.weight(1f), fontWeight = FontWeight.SemiBold)
+            Text(
+                text = if (showPercent) "${bucket.count}명 (${percent}%)" else "${bucket.count}명",
+                color = MaterialTheme.colorScheme.secondary
+            )
+        }
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(14.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(SugarDivider)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth(fraction.coerceIn(0f, 1f))
+                    .height(14.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(color)
+            )
+        }
+    }
+}
+
+private fun chartPalette(): List<Color> = listOf(
+    SugarAccent,
+    SugarPerformance,
+    SugarChartBlue,
+    SugarChartPurple,
+    SugarChartOrange,
+    SugarChartGreen,
+    SugarChartDanger,
+    SugarChartLine,
+    SugarChartText
+)
+
+private fun monthlyBuckets(
+    members: List<Member>,
+    year: Int,
+    dateValue: (Member) -> String
+): List<StatBucket> {
+    val counts = IntArray(12)
+    members.forEach { member ->
+        val date = parseDateOrNull(dateValue(member)) ?: return@forEach
+        if (date.year == year) {
+            counts[date.monthValue - 1] += 1
+        }
+    }
+    return (1..12).map { month -> StatBucket("${month}월", counts[month - 1]) }
+}
+
+private fun yearlyBuckets(
+    members: List<Member>,
+    dateValue: (Member) -> String
+): List<StatBucket> {
+    val counts = members
+        .mapNotNull { member -> parseDateOrNull(dateValue(member))?.year }
+        .groupingBy { it }
+        .eachCount()
+    if (counts.isEmpty()) return emptyList()
+    return (counts.keys.min()..counts.keys.max()).map { year ->
+        StatBucket("${year}년", counts[year] ?: 0)
+    }
+}
+
+private fun Member.isCurrentMember(today: LocalDate): Boolean {
+    val start = parseDateOrNull(startDate)
+    val end = parseDateOrNull(endDate)
+    val alreadyStarted = start == null || !start.isAfter(today)
+    val notExpired = end == null || !end.isBefore(today)
+    return alreadyStarted && notExpired
+}
+
+private fun genderBuckets(members: List<Member>): List<StatBucket> {
+    val female = members.count { it.gender == "녀" || it.gender == "여" || it.gender.contains("여") }
+    val male = members.size - female
+    return listOf(StatBucket("여성", female), StatBucket("남성", male))
+}
+
+private fun studentAdultBuckets(members: List<Member>): List<StatBucket> {
+    val students = members.count { it.school.isNotBlank() }
+    return listOf(
+        StatBucket("학생", students),
+        StatBucket("성인", members.size - students)
+    )
+}
+
+private fun workoutTimeBuckets(members: List<Member>): List<StatBucket> {
+    val timeOrder = workoutTimeOptions()
+    val grouped = members
+        .map { it.workoutTime.trim() }
+        .filter { it.isNotBlank() }
+        .groupingBy { it }
+        .eachCount()
+    return timeOrder.map { label -> StatBucket(label, grouped[label] ?: 0) }
+}
+
+private fun ageGroupBuckets(members: List<Member>): List<StatBucket> {
+    val ageGroups = linkedMapOf(
+        "10대" to 0,
+        "20대" to 0,
+        "30대" to 0,
+        "40대" to 0,
+        "50대 이상" to 0
+    )
+    members.forEach { member ->
+        val age = calculateAge(member.birthDate) ?: member.age.takeIf { it > 0 } ?: return@forEach
+        val key = when {
+            age in 10..19 -> "10대"
+            age in 20..29 -> "20대"
+            age in 30..39 -> "30대"
+            age in 40..49 -> "40대"
+            age >= 50 -> "50대 이상"
+            else -> null
+        }
+        if (key != null) {
+            ageGroups[key] = ageGroups.getValue(key) + 1
+        }
+    }
+    return ageGroups.map { (label, count) -> StatBucket(label, count) }
+}
+
+private fun workoutTimeOptions(): List<String> = listOf(
+    "오전 6시", "오전 7시", "오전 8시", "오전 9시", "오전 10시", "오전 11시",
+    "오후 12시", "오후 1시", "오후 2시", "오후 3시", "오후 4시", "오후 5시",
+    "오후 6시", "오후 7시", "오후 8시", "오후 9시", "오후 10시", "오후 11시",
+    "오후 00시"
+)
 
 @Composable
 private fun MemberFormScreen(
     initial: Member? = null,
+    existingMembers: List<Member> = emptyList(),
     onSave: (Member) -> Unit,
-    onCancel: (() -> Unit)? = null
+    onCancel: (() -> Unit)? = null,
+    onDelete: ((Member) -> Unit)? = null
 ) {
     val context = LocalContext.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     var member by remember(initial) {
         mutableStateOf(initial ?: newMember())
     }
     var showHoldDialog by remember { mutableStateOf(false) }
     var showExtraDaysDialog by remember { mutableStateOf(false) }
+    var showDeleteDialog by remember { mutableStateOf(false) }
     var pendingPhotoPick by remember { mutableStateOf(false) }
+    val duplicateMember = remember(member.name, member.birthDate, member.id, existingMembers) {
+        isDuplicateMember(member, existingMembers)
+    }
     val photoPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
         if (uri != null) member = member.copy(photoUri = uri.toString())
     }
@@ -942,6 +1744,13 @@ private fun MemberFormScreen(
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.primary
                 )
+                if (duplicateMember) {
+                    Text(
+                        "이미 같은 이름과 년월일의 회원이 등록되어 있습니다.",
+                        color = MaterialTheme.colorScheme.error,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                }
                 PhoneFieldLine("전화번호", member.phone) { member = member.copy(phone = it) }
                 TextFieldLine("비상연락처 이름", member.emergencyName) { member = member.copy(emergencyName = it) }
                 PhoneFieldLine("비상연락번호", member.emergencyPhone) { member = member.copy(emergencyPhone = it) }
@@ -1025,8 +1834,9 @@ private fun MemberFormScreen(
             ) {
                 Row(Modifier.padding(14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     Button(
-                        enabled = member.name.isNotBlank(),
+                        enabled = member.name.isNotBlank() && !duplicateMember,
                         onClick = {
+                            keyboardController?.hide()
                             onSave(member)
                             if (initial == null) {
                                 member = newMember()
@@ -1036,6 +1846,11 @@ private fun MemberFormScreen(
                     ) { Text("저장") }
                     if (onCancel != null) {
                         OutlinedButton(onClick = onCancel, shape = RoundedCornerShape(8.dp)) { Text("취소") }
+                    }
+                    if (initial != null && onDelete != null) {
+                        OutlinedButton(onClick = { showDeleteDialog = true }, shape = RoundedCornerShape(8.dp)) {
+                            Text("회원 삭제")
+                        }
                     }
                 }
             }
@@ -1062,6 +1877,26 @@ private fun MemberFormScreen(
             }
         )
     }
+    if (showDeleteDialog && initial != null && onDelete != null) {
+        AlertDialog(
+            onDismissRequest = { showDeleteDialog = false },
+            title = { Text("회원 삭제") },
+            text = { Text("${member.name.ifBlank { "이 회원" }} 정보를 삭제하시겠습니까? 삭제 후 되돌릴 수 없습니다.") },
+            confirmButton = {
+                Button(onClick = {
+                    showDeleteDialog = false
+                    onDelete(member)
+                }) {
+                    Text("삭제")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showDeleteDialog = false }) {
+                    Text("취소")
+                }
+            }
+        )
+    }
 }
 
 private fun newMember(): Member = Member(
@@ -1072,32 +1907,44 @@ private fun newMember(): Member = Member(
 @Composable
 private fun ProfilePhoto(uri: String) {
     val context = LocalContext.current
-    val imageBitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(initialValue = null, uri) {
+    val imageState by produceState(initialValue = ProfileImageState(loading = uri.isNotBlank()), uri) {
         value = if (uri.isBlank()) {
-            null
+            ProfileImageState(loading = false)
         } else {
-            withContext(Dispatchers.IO) {
+            val bitmap = withContext(Dispatchers.IO) {
                 runCatching {
                     context.contentResolver.openInputStream(Uri.parse(uri))?.use { stream ->
                         BitmapFactory.decodeStream(stream)?.asImageBitmap()
                     }
                 }.getOrNull()
             }
+            ProfileImageState(loading = false, image = bitmap)
         }
     }
     Box(contentAlignment = Alignment.Center, modifier = Modifier.fillMaxSize()) {
-        if (imageBitmap != null) {
-            Image(
-                bitmap = imageBitmap!!,
-                contentDescription = "프로필 사진",
-                modifier = Modifier.fillMaxSize(),
-                contentScale = ContentScale.Crop
-            )
-        } else {
-            Text(if (uri.isBlank()) "사진" else "변경", fontWeight = FontWeight.SemiBold)
+        when {
+            imageState.image != null -> {
+                Image(
+                    bitmap = imageState.image!!,
+                    contentDescription = "프로필 사진",
+                    modifier = Modifier.fillMaxSize(),
+                    contentScale = ContentScale.Crop
+                )
+            }
+            imageState.loading -> {
+                LoadingSpinner(size = 28)
+            }
+            else -> {
+                Text(if (uri.isBlank()) "사진" else "변경", fontWeight = FontWeight.SemiBold)
+            }
         }
     }
 }
+
+private data class ProfileImageState(
+    val loading: Boolean,
+    val image: androidx.compose.ui.graphics.ImageBitmap? = null
+)
 
 @Composable
 private fun FormSection(
@@ -1240,21 +2087,31 @@ private fun WorkoutTimeFieldLine(
     onChange: (String) -> Unit
 ) {
     var showDialog by remember { mutableStateOf(false) }
-    OutlinedTextField(
-        value = value,
-        onValueChange = {},
-        label = { Text(label) },
-        placeholder = { Text("시간대 선택") },
-        modifier = Modifier.fillMaxWidth().clickable { showDialog = true },
-        readOnly = true,
-        singleLine = true,
-        shape = RoundedCornerShape(8.dp),
-        trailingIcon = {
-            TextButton(onClick = { showDialog = true }) {
-                Text("선택")
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(64.dp)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
+            .clickable { showDialog = true },
+        color = Color.Transparent,
+        shape = RoundedCornerShape(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Text(label, style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.secondary)
+                Text(
+                    value.ifBlank { "시간대 선택" },
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = if (value.isBlank()) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.onSurface
+                )
             }
+            Text("선택", color = MaterialTheme.colorScheme.primary, fontWeight = FontWeight.SemiBold)
         }
-    )
+    }
     if (showDialog) {
         WorkoutTimeDialog(
             selected = value,
@@ -1273,11 +2130,7 @@ private fun WorkoutTimeDialog(
     onDismiss: () -> Unit,
     onSelect: (String) -> Unit
 ) {
-    val options = listOf(
-        "오전 6시", "오전 7시", "오전 8시", "오전 9시", "오전 10시", "오전 11시",
-        "오후 12시", "오후 1시", "오후 2시", "오후 3시", "오후 4시", "오후 5시",
-        "오후 6시", "오후 7시", "오후 8시", "오후 9시", "오후 10시"
-    )
+    val options = workoutTimeOptions()
     AlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("운동 시간대 선택") },
@@ -1815,7 +2668,8 @@ private fun WorkoutScreen(viewModel: SugarViewModel) {
 private fun CalendarScreen(viewModel: SugarViewModel) {
     val members by viewModel.members.collectAsState()
     var visibleMonth by remember { mutableStateOf(YearMonth.now()) }
-    val expiryDates = members.mapNotNull { parseDateOrNull(it.endDate) }.toSet()
+    var selectedBirthdayDate by remember { mutableStateOf<LocalDate?>(null) }
+    var selectedBirthdayMembers by remember { mutableStateOf<List<Member>>(emptyList()) }
     val today = LocalDate.now()
     val firstDay = visibleMonth.atDay(1)
     val leadingBlankCount = firstDay.dayOfWeek.value % 7
@@ -1868,11 +2722,22 @@ private fun CalendarScreen(viewModel: SugarViewModel) {
                 rows.forEach { week ->
                     Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         week.forEach { date ->
+                            val birthdayMembers = if (date == null) {
+                                emptyList()
+                            } else {
+                                membersWithBirthdayOn(members, date)
+                            }
                             CalendarDayCell(
                                 date = date,
                                 isToday = date == today,
-                                hasExpiry = date != null && expiryDates.contains(date),
-                                modifier = Modifier.weight(1f)
+                                hasBirthday = birthdayMembers.isNotEmpty(),
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    if (birthdayMembers.isNotEmpty() && date != null) {
+                                        selectedBirthdayDate = date
+                                        selectedBirthdayMembers = birthdayMembers
+                                    }
+                                }
                             )
                         }
                         repeat(7 - week.size) {
@@ -1881,12 +2746,36 @@ private fun CalendarScreen(viewModel: SugarViewModel) {
                     }
                 }
                 Text(
-                    "골드 표시: 만료일이 등록된 날짜",
+                    "강조 표시: 생일이 등록된 날짜",
                     style = MaterialTheme.typography.labelLarge,
                     color = MaterialTheme.colorScheme.secondary
                 )
             }
         }
+    }
+    if (selectedBirthdayDate != null) {
+        AlertDialog(
+            onDismissRequest = {
+                selectedBirthdayDate = null
+                selectedBirthdayMembers = emptyList()
+            },
+            title = { Text("${selectedBirthdayDate!!.monthValue}월 ${selectedBirthdayDate!!.dayOfMonth}일 생일") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    selectedBirthdayMembers.forEach { member ->
+                        Text(member.name.ifBlank { "이름 없음" }, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    selectedBirthdayDate = null
+                    selectedBirthdayMembers = emptyList()
+                }) {
+                    Text("확인")
+                }
+            }
+        )
     }
 }
 
@@ -1894,18 +2783,22 @@ private fun CalendarScreen(viewModel: SugarViewModel) {
 private fun CalendarDayCell(
     date: LocalDate?,
     isToday: Boolean,
-    hasExpiry: Boolean,
-    modifier: Modifier = Modifier
+    hasBirthday: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit = {}
 ) {
     val shape = RoundedCornerShape(8.dp)
     val backgroundColor = when {
         date == null -> Color.Transparent
-        hasExpiry -> MaterialTheme.colorScheme.primaryContainer
+        hasBirthday -> MaterialTheme.colorScheme.primaryContainer
         else -> MaterialTheme.colorScheme.surface
     }
     val borderColor = if (isToday) MaterialTheme.colorScheme.primary else Color.Transparent
     Surface(
-        modifier = modifier.height(54.dp).border(1.dp, borderColor, shape),
+        modifier = modifier
+            .height(54.dp)
+            .border(1.dp, borderColor, shape)
+            .clickable(enabled = hasBirthday, onClick = onClick),
         color = backgroundColor,
         shape = shape
     ) {
@@ -1914,13 +2807,19 @@ private fun CalendarDayCell(
                 Text(
                     date.dayOfMonth.toString(),
                     textAlign = TextAlign.Center,
-                    fontWeight = if (isToday || hasExpiry) FontWeight.Bold else FontWeight.Normal,
-                    color = if (hasExpiry) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
+                    fontWeight = if (isToday || hasBirthday) FontWeight.Bold else FontWeight.Normal,
+                    color = if (hasBirthday) MaterialTheme.colorScheme.onPrimaryContainer else MaterialTheme.colorScheme.onSurface
                 )
             }
         }
     }
 }
+
+private fun membersWithBirthdayOn(members: List<Member>, date: LocalDate): List<Member> =
+    members.filter { member ->
+        val birthDate = parseDateOrNull(member.birthDate) ?: return@filter false
+        birthDate.monthValue == date.monthValue && birthDate.dayOfMonth == date.dayOfMonth
+    }
 
 @Composable
 private fun CombinationDialog(
@@ -1949,6 +2848,7 @@ private fun CombinationDialog(
 private fun SettingsScreen(viewModel: SugarViewModel) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val hideExpiredMembers by viewModel.hideExpiredMembers.collectAsState()
     var current by remember { mutableStateOf("") }
     var next by remember { mutableStateOf("") }
     var confirm by remember { mutableStateOf("") }
@@ -1959,6 +2859,10 @@ private fun SettingsScreen(viewModel: SugarViewModel) {
     var pendingBackupFileName by remember { mutableStateOf("sugar_boxing_members.csv") }
     var backupResult by remember { mutableStateOf("") }
     var bulkImportDialogMessage by remember { mutableStateOf("") }
+    var showResetMembersDialog by remember { mutableStateOf(false) }
+    var resetMembersConfirm by remember { mutableStateOf("") }
+    var resetMembersResult by remember { mutableStateOf("") }
+    var showBackupPasswordDialog by remember { mutableStateOf(false) }
     val backupLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("text/csv")
     ) { uri ->
@@ -2000,12 +2904,8 @@ private fun SettingsScreen(viewModel: SugarViewModel) {
                     backupResult = "CSV 파일을 읽지 못했습니다."
                     bulkImportDialogMessage = "CSV 파일을 읽지 못했습니다."
                 } else {
-                    viewModel.importMembersCsv(csv) { count ->
-                        backupResult = if (count > 0) {
-                            "${count}명의 회원을 대량 등록했습니다."
-                        } else {
-                            "대량 등록에 실패했거나 등록할 회원이 없습니다."
-                        }
+                    viewModel.importMembersCsv(csv) { result ->
+                        backupResult = importResultMessage(result)
                         bulkImportDialogMessage = backupResult
                     }
                 }
@@ -2018,18 +2918,33 @@ private fun SettingsScreen(viewModel: SugarViewModel) {
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         PageHeader("설정", "알림 기간과 회원 정보 열람 비밀번호를 관리합니다.")
+        FormSection("회원 목록 표시") {
+            Row(
+                modifier = Modifier.fillMaxWidth().clickable {
+                    viewModel.setHideExpiredMembers(!hideExpiredMembers)
+                },
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Checkbox(
+                    checked = hideExpiredMembers,
+                    onCheckedChange = { viewModel.setHideExpiredMembers(it) }
+                )
+                Spacer(Modifier.width(8.dp))
+                Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text("만료자는 표시 안 함", fontWeight = FontWeight.SemiBold)
+                    Text(
+                        if (hideExpiredMembers) "회원 목록에서 만료된 회원을 숨깁니다." else "회원 목록에 만료된 회원도 함께 표시합니다.",
+                        color = MaterialTheme.colorScheme.secondary
+                    )
+                }
+            }
+        }
         FormSection("백업 및 대량 등록") {
             Text("백업 CSV의 1행에는 회원 정보 항목명이 표시됩니다.", color = MaterialTheme.colorScheme.secondary)
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Button(
                     shape = RoundedCornerShape(8.dp),
-                    onClick = {
-                        scope.launch {
-                            pendingBackupCsv = viewModel.exportMembersCsv()
-                            pendingBackupFileName = "sugar_boxing_members.csv"
-                            backupLauncher.launch(pendingBackupFileName)
-                        }
-                    }
+                    onClick = { showBackupPasswordDialog = true }
                 ) {
                     Text("백업 CSV 생성")
                 }
@@ -2053,6 +2968,20 @@ private fun SettingsScreen(viewModel: SugarViewModel) {
                 }
             }
             if (backupResult.isNotBlank()) Text(backupResult, fontWeight = FontWeight.SemiBold)
+        }
+        FormSection("회원 초기화") {
+            Text("등록된 모든 회원 정보가 삭제됩니다. 초기화 전 백업 CSV 생성을 권장합니다.", color = MaterialTheme.colorScheme.secondary)
+            OutlinedButton(
+                shape = RoundedCornerShape(8.dp),
+                onClick = {
+                    resetMembersConfirm = ""
+                    resetMembersResult = ""
+                    showResetMembersDialog = true
+                }
+            ) {
+                Text("회원 정보 초기화")
+            }
+            if (resetMembersResult.isNotBlank()) Text(resetMembersResult, fontWeight = FontWeight.SemiBold)
         }
         FormSection("만료 알림") {
             Text("만료일이 설정한 기간 안에 들어오면 로컬 알림으로 알려줍니다.", color = MaterialTheme.colorScheme.secondary)
@@ -2157,6 +3086,65 @@ private fun SettingsScreen(viewModel: SugarViewModel) {
             confirmButton = {
                 Button(onClick = { bulkImportDialogMessage = "" }) {
                     Text("확인")
+                }
+            }
+        )
+    }
+    if (showBackupPasswordDialog) {
+        PasswordDialog(
+            viewModel = viewModel,
+            onDismiss = { showBackupPasswordDialog = false },
+            onSuccess = {
+                showBackupPasswordDialog = false
+                scope.launch {
+                    pendingBackupCsv = viewModel.exportMembersCsv()
+                    pendingBackupFileName = "sugar_boxing_members.csv"
+                    backupLauncher.launch(pendingBackupFileName)
+                }
+            }
+        )
+    }
+    if (showResetMembersDialog) {
+        AlertDialog(
+            onDismissRequest = {
+                showResetMembersDialog = false
+                resetMembersConfirm = ""
+            },
+            title = { Text("회원 정보 초기화") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("등록된 모든 회원 정보가 삭제됩니다. 계속하려면 DELETE를 입력해주세요.")
+                    OutlinedTextField(
+                        value = resetMembersConfirm,
+                        onValueChange = { resetMembersConfirm = it },
+                        label = { Text("확인 문구") },
+                        placeholder = { Text("DELETE") },
+                        singleLine = true,
+                        shape = RoundedCornerShape(8.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = resetMembersConfirm == "DELETE",
+                    onClick = {
+                        showResetMembersDialog = false
+                        resetMembersConfirm = ""
+                        viewModel.resetMembers { _, message ->
+                            resetMembersResult = message
+                        }
+                    }
+                ) {
+                    Text("초기화")
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = {
+                    showResetMembersDialog = false
+                    resetMembersConfirm = ""
+                }) {
+                    Text("취소")
                 }
             }
         )
